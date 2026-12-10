@@ -216,12 +216,40 @@ class Pi0(model.BaseModel):
                 seed=(config.goal_cross_attention_seed + 1_000_003 * (layer_index + 1))
                 % (2**63 - 1),
             )
+        self.goal_vision = None
+        if config.goal_encoder_type != "shared":
+            from rlinf.models.embodiment.openpi.modules.goal_vision import (
+                ENCODER_IDS,
+                GoalVisionEncoder,
+            )
+
+            self.goal_vision = GoalVisionEncoder(
+                config.goal_encoder_type,
+                self.img,
+                paligemma_config.width,
+                config.goal_encoder_path,
+                config.goal_encoder_seed,
+            )
+            self.register_buffer(
+                "goal_encoder_spec",
+                torch.tensor(
+                    [
+                        1,
+                        ENCODER_IDS[config.goal_encoder_type],
+                        224,
+                        self.goal_vision.patch_size,
+                        paligemma_config.width,
+                    ],
+                    dtype=torch.int64,
+                ),
+            )
         # Persistent tensor metadata works with FSDP state_dict and safetensors.
         # Old prefix-only checkpoints retain their original key layout.
         if (
             config.goal_cross_attention_layers
             or not config.goal_in_prefix
             or config.goal_prefix_mode != "joint"
+            or self.goal_vision is not None
         ):
             spec = [
                 int(config.goal_in_prefix),
@@ -277,6 +305,16 @@ class Pi0(model.BaseModel):
         ):
             error_msgs.append(
                 "GIFT checkpoint/config mismatch: match goal_injection_mode and gift_use_difference."
+            )
+        encoder_spec = state_dict.get(prefix + "goal_encoder_spec")
+        expected_encoder = getattr(self, "goal_encoder_spec", None)
+        if (encoder_spec is None) != (expected_encoder is None) or (
+            encoder_spec is not None
+            and expected_encoder is not None
+            and not torch.equal(encoder_spec.cpu(), expected_encoder.cpu())
+        ):
+            error_msgs.append(
+                "Goal encoder checkpoint/config mismatch: match goal_encoder_type"
             )
         super()._load_from_state_dict(
             state_dict,
@@ -345,10 +383,13 @@ class Pi0(model.BaseModel):
             or self._config.goal_cross_attention_layers
             or not self._config.goal_in_prefix
             or self._config.goal_prefix_mode != "joint"
+            or self.goal_vision is not None
         ) and "right_wrist_0_rgb" not in obs.images:
             raise ValueError("Goal conditioning requires the third goal-image slot.")
         for name in image_names:
-            if self.gift is not None and name in {"base_0_rgb", "right_wrist_0_rgb"}:
+            if self.goal_vision is not None and name == "right_wrist_0_rgb":
+                image_tokens = self.goal_vision(obs.images[name])
+            elif self.gift is not None and name in {"base_0_rgb", "right_wrist_0_rgb"}:
                 image_tokens, features = self.img(
                     obs.images[name], return_features=True
                 )
@@ -706,11 +747,15 @@ class Pi0(model.BaseModel):
         if precision == "bfloat16":
             self.llm.to(dtype=torch.bfloat16)
             self.img.to(dtype=torch.bfloat16)
+            if self.goal_vision is not None:
+                self.goal_vision.set_precision(torch.bfloat16)
             if self.gift is not None:
                 self.gift.float()
         elif precision == "float32":
             self.llm.to(dtype=torch.float32)
             self.img.to(dtype=torch.float32)
+            if self.goal_vision is not None:
+                self.goal_vision.set_precision(torch.float32)
             if self.gift is not None:
                 self.gift.float()
             return
@@ -859,6 +904,11 @@ class Pi0(model.BaseModel):
         ]
         if self.gift is not None:
             names.append("GoalFeatureInjection")
+        if self.goal_vision is not None:
+            # Keep the independent encoder's BF16 parameters out of the root
+            # flat parameter that owns the FP32 goal role embedding. SigLIP's
+            # existing nested wraps still isolate its FP32 stem and positions.
+            names.append("GoalVisionEncoder")
         if self.rlt_cfg.use_rlt:
             names.append("RLTSelfAttentionLayer")
         return names
@@ -1059,7 +1109,9 @@ class Pi0(model.BaseModel):
         del kwargs
         # Preserve the established SFT runtime. Direct compute_loss also supports
         # both checkpoint implementations when explicitly enabled by its caller.
-        if hasattr(self, "gradient_checkpointing_disable"):
+        if not self._config.sft_keep_gradient_checkpointing and hasattr(
+            self, "gradient_checkpointing_disable"
+        ):
             self.gradient_checkpointing_disable()
         observation, actions = self._unpack_sft_batch(data)
         observation = self._observation_to_device(observation)
@@ -1191,8 +1243,12 @@ class Pi0(model.BaseModel):
         self.llm.gradient_checkpointing_use_reentrant = use_reentrant
         self.img.encoder.gradient_checkpointing = True
         self.img.encoder.gradient_checkpointing_use_reentrant = use_reentrant
+        if self.goal_vision is not None:
+            self.goal_vision.set_gradient_checkpointing(True, use_reentrant)
 
     def gradient_checkpointing_disable(self, **kwargs):
         """Disable gradient checkpointing (used by the eval / no-recompute path)."""
         self.llm.gradient_checkpointing = False
         self.img.encoder.gradient_checkpointing = False
+        if self.goal_vision is not None:
+            self.goal_vision.set_gradient_checkpointing(False)

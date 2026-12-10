@@ -172,11 +172,16 @@ def _worker(
                 env.close()
                 seed = data.pop("seed")
                 atomic_sequence = data.pop("atomic_sequence", None)
+                ordered_subgoals = data.pop("ordered_subgoals", None)
                 env = OffScreenRenderEnv(**data)
                 if atomic_sequence is not None:
                     from rlinf.envs.sim.libero.atomic_eval import AtomicSequenceEnv
 
                     env = AtomicSequenceEnv(env, **atomic_sequence)
+                if ordered_subgoals is not None:
+                    from rlinf.envs.sim.libero.ordered_eval import OrderedPlacementEnv
+
+                    env = OrderedPlacementEnv(env, ordered_subgoals)
                 env.seed(seed)
                 p.send(None)
             elif cmd == "begin_atomic_sequence":

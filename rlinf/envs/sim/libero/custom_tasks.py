@@ -29,18 +29,26 @@ class CustomTaskBenchmark(Benchmark):
     """Expose manifest tasks through LIBERO's benchmark interface.
 
     Paths are relative to the manifest. Initial states are trusted local torch
-    files, loaded once per distinct path on the CPU. BDDL defines success.
+    files, loaded once per distinct path on the CPU. BDDL defines terminal
+    relations; ordered manifests additionally require the runtime order monitor.
     """
 
-    def __init__(self, manifest_path: str | Path) -> None:
+    def __init__(
+        self, manifest_path: str | Path, allow_ordered_goals: bool = False
+    ) -> None:
         super().__init__(task_order_index=0)
         path = Path(manifest_path).expanduser().resolve(strict=True)
         manifest = json.loads(path.read_text(encoding="utf-8"))
         entries = manifest.get("tasks", [])
         if not isinstance(entries, list) or not entries:
             raise ValueError(f"Custom task manifest must contain tasks: {path}")
-        if manifest.get("order_required", False) is not False:
-            raise ValueError("Custom LIBERO tasks do not support ordered goals.")
+        if (
+            manifest.get("order_required", False) is not False
+            and not allow_ordered_goals
+        ):
+            raise ValueError(
+                "Ordered tasks require env.eval.ordered_success.enabled=true."
+            )
         self.name = "libero_custom"
         self.tasks: list[Task] = []
         self._states_by_path: dict[Path, Any] = {}
@@ -52,7 +60,10 @@ class CustomTaskBenchmark(Benchmark):
             if not isinstance(name, str) or not name or name in names:
                 raise ValueError(f"Custom task keys must be unique strings: {name!r}")
             names.add(name)
-            if entry.get("order_required", False) is not False:
+            if (
+                entry.get("order_required", False) is not False
+                and not allow_ordered_goals
+            ):
                 raise ValueError(f"Ordered custom task is unsupported: {name}")
             bddl = (path.parent / entry["bddl_file"]).resolve(strict=True)
             states_path = (path.parent / entry["initial_states"]).resolve(strict=True)

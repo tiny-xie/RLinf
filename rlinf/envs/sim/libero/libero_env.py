@@ -159,6 +159,19 @@ class LiberoEnv(gym.Env):
         self.start_idx = 0
 
         self.custom_task_manifest = cfg.get("custom_task_manifest", None)
+        self.ordered_success_enabled = bool(
+            OmegaConf.select(cfg, "ordered_success.enabled", default=False)
+        )
+        if self.ordered_success_enabled and (
+            not self.is_eval
+            or not self.custom_task_manifest
+            or get_libero_type() != "standard"
+            or self.auto_reset
+            or not self.ignore_terminations
+        ):
+            raise ValueError(
+                "Ordered success requires standard custom eval tasks, auto_reset=False and ignore_terminations=True."
+            )
         self.goal_image_enabled = bool(
             OmegaConf.select(cfg, "goal_image.enabled", default=False)
         )
@@ -189,7 +202,10 @@ class LiberoEnv(gym.Env):
                 )
             from rlinf.envs.sim.libero.custom_tasks import CustomTaskBenchmark
 
-            self.task_suite = CustomTaskBenchmark(self.custom_task_manifest)
+            self.task_suite = CustomTaskBenchmark(
+                self.custom_task_manifest,
+                allow_ordered_goals=self.ordered_success_enabled,
+            )
         else:
             self.task_suite: Benchmark = get_benchmark_overridden(cfg.task_suite_name)()
 
@@ -245,6 +261,7 @@ class LiberoEnv(gym.Env):
                 os.environ["LIBERO_TYPE"] = _type_val
                 seed = param.pop("seed")
                 atomic_sequence = param.pop("atomic_sequence", None)
+                ordered_subgoals = param.pop("ordered_subgoals", None)
 
                 if _type_val in ["pro", "plus"]:
                     sys.path[:] = [p for p in sys.path if "opt/libero" not in p]
@@ -302,6 +319,10 @@ class LiberoEnv(gym.Env):
                         from rlinf.envs.sim.libero.atomic_eval import AtomicSequenceEnv
 
                         env = AtomicSequenceEnv(env, **atomic_sequence)
+                if ordered_subgoals is not None:
+                    from rlinf.envs.sim.libero.ordered_eval import OrderedPlacementEnv
+
+                    env = OrderedPlacementEnv(env, ordered_subgoals)
                 env.seed(seed)
                 return env
 
@@ -504,6 +525,10 @@ class LiberoEnv(gym.Env):
                     "seed": self.seed,
                 }
             )
+            if self.ordered_success_enabled:
+                env_fn_params[-1]["ordered_subgoals"] = (
+                    self.task_suite.get_task_subgoals(self.task_ids[env_id])
+                )
             if self.atomic_sequence_enabled:
                 from libero.libero.envs.bddl_utils import robosuite_parse_problem
 
@@ -544,8 +569,40 @@ class LiberoEnv(gym.Env):
                     goal_mode = OmegaConf.select(
                         self.cfg, "goal_image.mode", default="terminal"
                     )
-                    if goal_mode not in {"terminal", "g1"}:
-                        raise ValueError("goal_image.mode must be 'terminal' or 'g1'.")
+                    if goal_mode not in {"terminal", "g1", "held_insertion"}:
+                        raise ValueError("Unsupported goal_image.mode.")
+                    if goal_mode == "held_insertion":
+                        if (
+                            not OmegaConf.select(self.cfg, "goal_image.template_path")
+                            or not OmegaConf.select(
+                                self.cfg,
+                                "goal_image.refresh_on_stage_change",
+                                default=False,
+                            )
+                            or OmegaConf.select(self.cfg, "goal_image.robot_pose_path")
+                            or OmegaConf.select(
+                                self.cfg,
+                                "goal_image.reset_robot_between_subgoals",
+                                default=False,
+                            )
+                            or OmegaConf.select(
+                                self.cfg, "goal_image.pick_place.enabled", default=False
+                            )
+                        ):
+                            raise ValueError(
+                                "Held insertion requires templates and stage refresh, without robot poses, homing or pick/place."
+                            )
+                        from rlinf.envs.sim.libero.insertion_goal import (
+                            load_insertion_goal_profiles,
+                        )
+
+                        load_insertion_goal_profiles(
+                            self.cfg.goal_image.template_path,
+                            [
+                                tuple(str(x).lower() for x in item["predicate"])
+                                for item in subgoals
+                            ],
+                        )
                     if goal_mode == "g1":
                         if (
                             not OmegaConf.select(
@@ -571,6 +628,10 @@ class LiberoEnv(gym.Env):
                         )
                     env_fn_params[-1]["atomic_sequence"].update(
                         goal_image=True,
+                        goal_image_mode=goal_mode,
+                        goal_template_path=OmegaConf.select(
+                            self.cfg, "goal_image.template_path", default=None
+                        ),
                         goal_robot_pose_path=OmegaConf.select(
                             self.cfg, "goal_image.robot_pose_path", default=None
                         ),
@@ -589,6 +650,23 @@ class LiberoEnv(gym.Env):
                             )
                         ),
                     )
+                if self.goal_image_enabled and OmegaConf.select(
+                    self.cfg, "goal_image.minimax.enabled", default=False
+                ):
+                    if OmegaConf.select(
+                        self.cfg, "goal_image.pick_place.enabled", default=False
+                    ):
+                        raise ValueError(
+                            "MiniMax goals cannot be combined with pick/place templates."
+                        )
+                    minimax_cfg = OmegaConf.to_container(
+                        self.cfg.goal_image.minimax, resolve=True
+                    )
+                    minimax_cfg["context"] = (
+                        f"rank{self.seed_offset}_env{env_id}"
+                        f"_task{self.task_ids[env_id]}_trial{self.trial_ids[env_id]}"
+                    )
+                    env_fn_params[-1]["atomic_sequence"]["minimax_goal"] = minimax_cfg
                 if self.goal_image_enabled and OmegaConf.select(
                     self.cfg, "goal_image.pick_place.enabled", default=False
                 ):
@@ -935,6 +1013,11 @@ class LiberoEnv(gym.Env):
             episode_info["pick_place_timed_out"] = np.asarray(
                 infos["pick_place_timed_out"]
             )
+        if self.ordered_success_enabled:
+            from rlinf.envs.sim.libero.ordered_eval import ORDER_RESULT_FIELDS
+
+            for key in ORDER_RESULT_FIELDS:
+                episode_info[key] = np.asarray(infos[key])
         infos["episode"] = to_tensor(episode_info)
         return infos
 
@@ -1051,7 +1134,7 @@ class LiberoEnv(gym.Env):
             )
         if self.current_raw_obs is None:
             self.current_raw_obs = [None] * self.num_envs
-        if self.atomic_sequence_enabled:
+        if self.atomic_sequence_enabled or self.ordered_success_enabled:
             started = self.env.begin_atomic_sequence(id=env_idx)
             self.task_descriptions = self.task_descriptions.copy()
             for i, idx in enumerate(env_idx):
@@ -1120,11 +1203,26 @@ class LiberoEnv(gym.Env):
         self.current_raw_obs = raw_obs
         infos = list_of_dict_to_dict_of_list(info_lists)
         truncations = self.elapsed_steps >= self.cfg.max_episode_steps
+        goal_failures = np.asarray(
+            infos.get(
+                "goal_generation_failed", np.zeros(len(terminations), dtype=bool)
+            ),
+            dtype=bool,
+        )
+        truncations = truncations | goal_failures
         obs = None if _skip_obs_wrap else self._wrap_obs(raw_obs)
 
         step_reward = self._calc_step_reward(terminations)
 
         infos = self._record_metrics(step_reward, terminations, infos)
+        if "goal_generation_failed" in infos:
+            infos["episode"]["goal_generation_failed"] = to_tensor(goal_failures)
+            infos["episode"]["goal_generation_stage"] = to_tensor(
+                np.asarray(infos["goal_image_stage"], dtype=np.int64)
+            )
+        for key in ("goal_image_repacked", "goal_image_native_goal"):
+            if key in infos:
+                infos["episode"][key] = to_tensor(np.asarray(infos[key], dtype=bool))
         if self.ignore_terminations:
             infos["episode"]["success_at_end"] = to_tensor(terminations)
             terminations[:] = False

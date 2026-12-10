@@ -17,10 +17,13 @@ import gc
 import importlib
 import os
 import random
+import socket
 import sys
 from contextlib import contextmanager
 from functools import partial, wraps
+from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Optional
+from uuid import uuid4
 
 import numpy as np
 import torch
@@ -30,6 +33,23 @@ from torch.optim import Optimizer
 
 from rlinf.scheduler import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
+
+
+def isolate_worker_compiler_cache() -> dict[str, str]:
+    """Create process-specific compiler caches beneath configured cache roots.
+
+    Call before loading a model or starting compiler subprocesses. Dataset and
+    downloaded model caches remain shared across workers.
+    """
+    namespace = Path(socket.gethostname()) / f"worker-{os.getpid()}-{uuid4().hex[:12]}"
+    paths = {}
+    for variable in ("TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR"):
+        if root := os.environ.get(variable):
+            path = Path(root) / namespace
+            path.mkdir(parents=True, exist_ok=True)
+            os.environ[variable] = str(path)
+            paths[variable] = str(path)
+    return paths
 
 
 def clear_memory(sync=True):

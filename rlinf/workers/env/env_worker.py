@@ -13,7 +13,10 @@
 # limitations under the License.
 
 import asyncio
+import json
+import math
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -59,6 +62,7 @@ class EnvWorker(Worker):
         self.cfg = cfg
         self.train_video_cnt = 0
         self.eval_video_cnt = 0
+        self._eval_result_round = 0
         self.should_stop = False
 
         self.env_list = []
@@ -551,6 +555,7 @@ class EnvWorker(Worker):
             elif "episode" in infos:
                 for key in infos["episode"]:
                     env_info[key] = infos["episode"][key][newly_done].cpu()
+            self._save_eval_episode_results(stage_id, newly_done, env_info)
 
         rlt_switch_flags = (
             infos["rlt_switch_flags"] if "rlt_switch_flags" in infos else None
@@ -563,6 +568,82 @@ class EnvWorker(Worker):
             transition=EnvTransition(rlt_switch_flags=rlt_switch_flags),
         )
         return env_output, env_info
+
+    def _save_eval_episode_results(
+        self, stage_id: int, newly_done: torch.Tensor, episode_info: dict[str, Any]
+    ) -> None:
+        """Record completed LIBERO trials from the same once-success used in metrics."""
+        cfg = self.cfg.env.eval
+        log_path = OmegaConf.select(self.cfg, "runner.logger.log_path")
+        if (
+            cfg.env_type != "libero"
+            or cfg.auto_reset
+            or not cfg.get("save_episode_results", True)
+            or not log_path
+        ):
+            return
+        env = self.eval_env_list[stage_id]
+        task_ids = get_env_attr(env, "task_ids")
+        trial_ids = get_env_attr(env, "trial_ids")
+        seed = int(get_env_attr(env, "seed"))
+        video_count = get_env_attr(env, "video_cnt")
+        video_path = None
+        if cfg.video_cfg.save_video and video_count is not None:
+            video_path = str(
+                Path(cfg.video_cfg.video_base_dir)
+                / f"seed_{seed}"
+                / f"{video_count}.mp4"
+            )
+        nrows = math.isqrt(len(task_ids))
+        records = []
+        for index, env_id in enumerate(torch.where(newly_done)[0].cpu().tolist()):
+            records.append(
+                {
+                    "eval_round": self._eval_result_round,
+                    "eval_seed": int(cfg.seed),
+                    "env_seed": seed,
+                    "batch_index": self._eval_result_batch,
+                    "env_rank": self._rank,
+                    "stage_id": stage_id,
+                    "env_id": env_id,
+                    "task_id": int(task_ids[env_id]),
+                    "trial_id": int(trial_ids[env_id]),
+                    "success_once": bool(episode_info["success_once"][index]),
+                    "episode_len": int(episode_info["episode_len"][index]),
+                    "video_path": video_path,
+                    "video_tile_row": env_id % nrows if video_path else None,
+                    "video_tile_column": env_id // nrows if video_path else None,
+                }
+            )
+        if "goal_generation_failed" in episode_info:
+            for index, record in enumerate(records):
+                record["goal_generation_failed"] = bool(
+                    episode_info["goal_generation_failed"][index]
+                )
+                record["goal_generation_stage"] = int(
+                    episode_info["goal_generation_stage"][index]
+                )
+        for key in ("goal_image_repacked", "goal_image_native_goal"):
+            if key in episode_info:
+                for index, record in enumerate(records):
+                    record[key] = bool(episode_info[key][index])
+        if cfg.get("ordered_success", {}).get("enabled", False):
+            from rlinf.envs.sim.libero.ordered_eval import ORDER_RESULT_FIELDS
+
+            boolean_fields = {
+                "order_required",
+                "order_violation",
+                "native_success_once",
+            }
+            for index, record in enumerate(records):
+                for key in ORDER_RESULT_FIELDS:
+                    value = episode_info[key][index]
+                    record[key] = bool(value) if key in boolean_fields else int(value)
+        directory = Path(log_path) / "episode_results"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"env_rank_{self._rank}_stage_{stage_id}.jsonl"
+        with path.open("a", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(record) + "\n" for record in records)
 
     def _build_chunk_final_obs(self, obs_list, infos_list):
         """Build per-env terminal observations for a whole chunk.
@@ -1272,7 +1353,9 @@ class EnvWorker(Worker):
     @Worker.timer("evaluate")
     def evaluate(self, input_channel: Channel, rollout_channel: Channel):
         eval_metrics = defaultdict(list)
+        self._eval_result_round = getattr(self, "_eval_result_round", 0) + 1
         for eval_rollout_epoch in range(self.eval_rollout_epoch):
+            self._eval_result_batch = eval_rollout_epoch
             if not self.cfg.env.eval.auto_reset or eval_rollout_epoch == 0:
                 for stage_id in range(self.stage_num):
                     self.eval_prev_done[stage_id] = torch.zeros(

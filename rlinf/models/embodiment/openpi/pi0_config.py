@@ -41,6 +41,12 @@ class Pi0Config:
     image_augmentation: bool = True
     # Identify LIBERO goal-image tokens in the third image slot.
     use_goal_role_embedding: bool = False
+    # Shared preserves the original image path; other values create a goal-only tower.
+    goal_encoder_type: str = "shared"
+    goal_encoder_path: str = ""
+    goal_encoder_seed: int = 0
+    # Keep the caller's FSDP checkpointing setting during SFT when requested.
+    sft_keep_gradient_checkpointing: bool = False
     # Keep the third image as a physical slot, but mask/zero it for pure AE goals.
     goal_in_prefix: bool = True
     # Joint prefix, or block-causal image/text/image ordering inspired by pi0.7.
@@ -59,6 +65,18 @@ class Pi0Config:
     gift_train_mode: str = "full"
 
     def __post_init__(self):
+        if self.goal_encoder_type not in {"shared", "pi05_siglip", "dinov2", "dinov3"}:
+            raise ValueError(f"Unknown goal_encoder_type: {self.goal_encoder_type!r}")
+        if self.goal_encoder_type != "shared" and (
+            not self.pi05
+            or self.pcd
+            or self.image_augmentation
+            or self.goal_injection_mode != "none"
+        ):
+            raise ValueError(
+                "Independent goal encoders require pi05=True, pcd=False, "
+                "image_augmentation=False and goal_injection_mode='none'"
+            )
         if self.goal_injection_mode not in {"none", "gift"}:
             raise ValueError(
                 f"Unknown goal_injection_mode: {self.goal_injection_mode!r}"

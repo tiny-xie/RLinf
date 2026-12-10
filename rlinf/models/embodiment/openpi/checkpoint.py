@@ -47,6 +47,7 @@ _BARE_PI0_PREFIXES = (
     "action_time_mlp_out.",
     "pointnet.",
     "gift.",
+    "goal_vision.",
 )
 
 _OLD_OPENPI_PREFIX = "paligemma_with_expert."
@@ -111,6 +112,7 @@ def _normalize_state_dict(state_dict):
                     "goal_role_embedding",
                     "goal_conditioning_spec",
                     "gift_conditioning_spec",
+                    "goal_encoder_spec",
                 }
             ):
                 key = rest
@@ -292,18 +294,29 @@ def _prepare_goal_attention_weights(
         for name, value in model.state_dict().items()
         if ".goal_attention." in name
         or name.startswith("gift.")
-        or name in {"goal_conditioning_spec", "gift_conditioning_spec"}
+        or name.startswith("goal_vision.")
+        or name
+        in {"goal_conditioning_spec", "gift_conditioning_spec", "goal_encoder_spec"}
     }
     incoming = {
         name: value
         for name, value in state_dict.items()
         if ".goal_attention." in name
         or name.startswith("gift.")
-        or name in {"goal_conditioning_spec", "gift_conditioning_spec"}
+        or name.startswith("goal_vision.")
+        or name
+        in {"goal_conditioning_spec", "gift_conditioning_spec", "goal_encoder_spec"}
     }
     if not incoming and not expected:
         return state_dict
     if not incoming and expected and allow_initialize:
+        if getattr(model, "goal_vision", None) is not None:
+            expected.update(
+                {
+                    f"goal_vision.{name}": value
+                    for name, value in model.goal_vision.initial_state_dict().items()
+                }
+            )
         if getattr(model, "gift", None) is not None:
             # The constructor sees a fresh SigLIP head, often all zeros. Copy
             # checkpoint weights here, not constructor weights, for adaptation.
@@ -337,5 +350,11 @@ def _prepare_goal_attention_weights(
     ):
         raise RuntimeError(
             "GIFT checkpoint/config mismatch: match gift_use_difference."
+        )
+    if "goal_encoder_spec" in expected and not torch.equal(
+        incoming["goal_encoder_spec"].cpu(), expected["goal_encoder_spec"].cpu()
+    ):
+        raise RuntimeError(
+            "Goal encoder checkpoint/config mismatch: match goal_encoder_type"
         )
     return state_dict

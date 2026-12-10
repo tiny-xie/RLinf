@@ -20,13 +20,20 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.config import SupportedModel
 from rlinf.models.embodiment.base_policy import ForwardType
-from rlinf.utils.utils import get_rng_state, set_rng_state
+from rlinf.utils.utils import (
+    get_rng_state,
+    isolate_worker_compiler_cache,
+    set_rng_state,
+)
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 
 
 class FSDPVlaSftWorker(FSDPSftWorker):
     def __init__(self, cfg: DictConfig):
+        compiler_caches = isolate_worker_compiler_cache()
         super().__init__(cfg)
+        if compiler_caches:
+            self.log_info(f"Compiler cache paths: {compiler_caches}")
 
     def build_dataloader(self, data_paths: Any, eval_dataset: bool = False):
         model_type = SupportedModel(self.cfg.actor.model.model_type)

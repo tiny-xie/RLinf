@@ -15,9 +15,12 @@
 import time
 import typing
 
+from omegaconf import OmegaConf
+
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.distributed import ScopedTimer
+from rlinf.utils.eval_episode_results import summarize_libero_episodes
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.metric_utils import compute_evaluate_metrics, print_metrics_table
@@ -98,12 +101,46 @@ class EmbodiedEvalRunner:
         eval_metrics.update(rollout_metrics)
         return eval_metrics
 
+    def _summarize_episode_results(self) -> None:
+        """Write per-task rates after each round, retaining individual outcomes."""
+        if (
+            OmegaConf.select(self.cfg, "env.eval.env_type") != "libero"
+            or OmegaConf.select(self.cfg, "env.eval.auto_reset", default=False)
+            or not OmegaConf.select(
+                self.cfg, "env.eval.save_episode_results", default=True
+            )
+        ):
+            return
+        summary = summarize_libero_episodes(
+            self.cfg.runner.logger.log_path,
+            OmegaConf.select(self.cfg, "env.eval.custom_task_manifest"),
+            OmegaConf.select(self.cfg, "rollout.model.model_path"),
+        )
+        if summary is not None:
+            latest = summary["rounds"][-1]
+            for task in latest["tasks"]:
+                rate = (
+                    "-"
+                    if task["success_rate"] is None
+                    else f"{task['success_rate']:.2%}"
+                )
+                self.logger.info(
+                    "Round %s | task %02d %s | success_once=%d/%d (%s)",
+                    latest["eval_round"],
+                    task["task_id"],
+                    task["task_key"],
+                    task["successes"],
+                    task["episodes"],
+                    rate,
+                )
+
     def run(self) -> None:
         """Run evaluation rounds and log each result before starting the next."""
         start_time = time.time()
         try:
             for step in range(self.eval_rounds):
                 eval_metrics = self.evaluate()
+                self._summarize_episode_results()
                 eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
                 if self.eval_rounds > 1:
                     eval_metrics["eval/round"] = step + 1
@@ -116,5 +153,11 @@ class EmbodiedEvalRunner:
                     metrics=eval_metrics,
                     log_path=self.metric_logger.log_path,
                 )
+        except BaseException:
+            try:
+                self._summarize_episode_results()
+            except Exception:
+                self.logger.exception("Could not summarize completed LIBERO episodes")
+            raise
         finally:
             self.metric_logger.finish()

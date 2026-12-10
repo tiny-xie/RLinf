@@ -53,9 +53,11 @@ def validate_atomic_subgoals(
             or not isinstance(predicate, list)
             or len(predicate) != 3
             or not all(isinstance(x, str) for x in predicate)
-            or predicate[0].lower() != "on"
+            or predicate[0].lower() not in {"on", "in"}
         ):
-            raise ValueError("Atomic subgoals require a prompt and an On predicate.")
+            raise ValueError(
+                "Atomic subgoals require a prompt and an On or In predicate."
+            )
         predicates.append(tuple(x.lower() for x in predicate))
     if len(set(predicates)) != len(predicates) or sorted(predicates) != sorted(
         tuple(x) for x in native_goals
@@ -208,6 +210,8 @@ class AtomicSequenceEnv:
         goal_robot_pose_path: str | None = None,
         refresh_goal_images: bool = False,
         goal_image_mode: str = "terminal",
+        goal_template_path: str | None = None,
+        minimax_goal: dict[str, Any] | None = None,
     ) -> None:
         if len(env.robots) != 1:
             raise ValueError("Atomic sequence evaluation requires one robot.")
@@ -221,8 +225,34 @@ class AtomicSequenceEnv:
         )
         if goal_image and instruction_mode != "atomic":
             raise ValueError("Visual subgoals require atomic instruction mode.")
-        if goal_image_mode not in {"terminal", "g1"}:
-            raise ValueError("goal_image_mode must be 'terminal' or 'g1'.")
+        if goal_image_mode not in {"terminal", "g1", "held_insertion"}:
+            raise ValueError("Unsupported goal_image_mode.")
+        if goal_image_mode == "held_insertion":
+            if (
+                not goal_image
+                or not refresh_goal_images
+                or not goal_template_path
+                or goal_robot_pose_path is not None
+                or reset_robot_between_subgoals
+            ):
+                raise ValueError(
+                    "Held insertion requires templates and stage refresh, without robot poses or homing."
+                )
+            from rlinf.envs.sim.libero.insertion_goal import (
+                load_insertion_goal_profiles,
+            )
+
+            self.insertion_profiles = load_insertion_goal_profiles(
+                goal_template_path, self.predicates
+            )
+        elif goal_template_path is not None:
+            raise ValueError("Goal templates require held_insertion mode.")
+        if (
+            goal_image
+            and goal_image_mode != "held_insertion"
+            and any(p[0] != "on" for p in self.predicates)
+        ):
+            raise ValueError("In goal images require held_insertion mode.")
         if goal_image_mode == "g1" and (
             not goal_image
             or not refresh_goal_images
@@ -236,6 +266,24 @@ class AtomicSequenceEnv:
             raise ValueError(
                 "Robot goal poses and goal refresh require goal-image mode."
             )
+        self.minimax_goal = None
+        if minimax_goal is not None:
+            if (
+                not goal_image
+                or not refresh_goal_images
+                or goal_image_mode != "terminal"
+                or goal_robot_pose_path is not None
+                or goal_template_path is not None
+                or reset_robot_between_subgoals
+                or instruction_mode != "atomic"
+            ):
+                raise ValueError(
+                    "MiniMax goals require atomic instructions and stage refresh, "
+                    "without robot poses, goal templates or robot homing."
+                )
+            from rlinf.envs.sim.libero.minimax_goal import MinimaxGoalGenerator
+
+            self.minimax_goal = MinimaxGoalGenerator(minimax_goal)
         self.goal_image_mode = goal_image_mode
         self.goal_image = goal_image
         self.robot_goal_poses = (
@@ -279,6 +327,9 @@ class AtomicSequenceEnv:
         self._releasing_goal: int | None = None
         self._waiting_for_policy = False
         self._finished = False
+        self._goal_generation_error = ""
+        self._goal_repacked = False
+        self._goal_native_valid = True
         self._active = True
         if self.goal_image:
             if self.refresh_goal_images:
@@ -292,7 +343,54 @@ class AtomicSequenceEnv:
         return self._observation(), self._task_description()
 
     def _refresh_goal_image(self) -> None:
+        """Freeze a trial whose scene cannot produce a valid goal image."""
+        try:
+            self._render_goal_image()
+        except ValueError as error:
+            from rlinf.utils.logging import get_logger
+
+            self._goal_generation_error = str(error)
+            self._goal_native_valid = False
+            self._finished = True
+            if self.minimax_goal is not None:
+                # A frozen API-failure slot must have the same dimensions as
+                # successful slots so batched observations remain stackable.
+                size = self.minimax_goal.reference_size
+                self._goal_images[self._stage] = np.zeros(
+                    (size, size, 3), dtype=np.uint8
+                )
+            else:
+                self._goal_images[self._stage] = self._refresh_obs()[
+                    "agentview_image"
+                ].copy()
+            get_logger().error(
+                "Atomic goal generation failed; truncating this trial: goal=%s error=%s",
+                self.predicates[self._stage],
+                error,
+            )
+
+    def _render_goal_image(self) -> None:
         """Render the active target from the current scene at a stage boundary."""
+        if self.minimax_goal is not None:
+            self._refresh_obs()
+            reference = self.minimax_goal.capture_reference(self.env)
+            self._goal_images[self._stage] = self.minimax_goal.generate(
+                reference, self.subgoals, self._stage
+            )
+            return
+        if self.goal_image_mode == "held_insertion":
+            from rlinf.envs.sim.libero.insertion_goal import render_insertion_goal
+
+            image, placement = render_insertion_goal(
+                self.env,
+                self.predicates[self._stage],
+                self.insertion_profiles[self._stage],
+            )
+            self._goal_images[self._stage] = image
+            self._goal_repacked |= bool(placement.get("existing_contents_moved", False))
+            self._goal_native_valid &= bool(placement["native_goal_in_visual_state"])
+            self.visual_goal_metadata = placement
+            return
         if self.goal_image_mode == "g1":
             from rlinf.envs.sim.libero.g1_eval import render_g1_subgoal_image
 
@@ -406,4 +504,8 @@ class AtomicSequenceEnv:
         info["atomic_task_description"] = self._task_description()
         if self.goal_image:
             info["goal_image_stage"] = self._stage
+            info["goal_generation_failed"] = bool(self._goal_generation_error)
+            if self.goal_image_mode == "held_insertion":
+                info["goal_image_repacked"] = self._goal_repacked
+                info["goal_image_native_goal"] = self._goal_native_valid
         return self._observation(), reward, self.env.check_success(), info

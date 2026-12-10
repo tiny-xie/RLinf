@@ -58,11 +58,15 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     goal_injection_mode = str(
         OmegaConf.select(model_cfg, "goal_injection_mode", default="none")
     )
+    goal_encoder_type = str(
+        OmegaConf.select(model_cfg, "goal_encoder_type", default="shared")
+    )
     extended_goal = (
         bool(goal_layers)
         or not goal_in_prefix
         or goal_prefix_mode != "joint"
         or goal_injection_mode != "none"
+        or goal_encoder_type != "shared"
     )
     use_goal_role_embedding = bool(
         OmegaConf.select(model_cfg, "use_goal_role_embedding", default=False)
@@ -129,6 +133,18 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             OmegaConf.select(model_cfg, "image_augmentation", default=True)
         ),
         "use_goal_role_embedding": use_goal_role_embedding,
+        "goal_encoder_type": goal_encoder_type,
+        "goal_encoder_path": str(
+            OmegaConf.select(model_cfg, "goal_encoder_path", default="") or ""
+        ),
+        "goal_encoder_seed": int(
+            OmegaConf.select(model_cfg, "goal_encoder_seed", default=0)
+        ),
+        "sft_keep_gradient_checkpointing": bool(
+            OmegaConf.select(
+                model_cfg, "sft_keep_gradient_checkpointing", default=False
+            )
+        ),
         "goal_in_prefix": goal_in_prefix,
         "goal_prefix_mode": goal_prefix_mode,
         "goal_cross_attention_layers": goal_layers,
