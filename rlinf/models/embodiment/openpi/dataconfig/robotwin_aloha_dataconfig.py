@@ -21,6 +21,7 @@ from openpi.training.config import DataConfig, DataConfigFactory, ModelTransform
 from typing_extensions import override
 
 from rlinf.models.embodiment.openpi.policies import aloha_policy
+from rlinf.models.embodiment.openpi.transforms.prompt import configure_prompt
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,6 +38,11 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
     # If True, maps the data to the internal Pi0 space (e.g., flipping specific joints).
     # Set to False for standard Aloha data that does not require realignment.
     adapt_to_pi: bool = True
+    # RoboTwin subtask demonstrations store an explicit RGB goal in each row.
+    use_goal_image: bool = False
+    goal_image_prompt: str | None = None
+    prompt_mode: str | None = None
+    fixed_prompt: str | None = None
 
     # Configuration to map dataset keys to the keys expected by the model.
     repack_transforms: _transforms.Group = dataclasses.field(
@@ -71,8 +77,25 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
     def create(
         self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig
     ) -> DataConfig:  # Apply Aloha-specific policy transforms (e.g. normalization).
+        repack = self.repack_transforms
+        if self.use_goal_image:
+            first, *rest = repack.inputs
+            if not isinstance(first, _transforms.RepackTransform):
+                raise ValueError("RoboTwin goals require a camera repack transform")
+            structure = {**first.structure, "goal_image": "goal_image"}
+            repack = dataclasses.replace(
+                repack, inputs=[_transforms.RepackTransform(structure), *rest]
+            )
         data_transforms = _transforms.Group(
-            inputs=[aloha_policy.AlohaInputs(adapt_to_pi=self.adapt_to_pi)],
+            inputs=[
+                aloha_policy.AlohaInputs(
+                    adapt_to_pi=self.adapt_to_pi,
+                    use_goal_image=self.use_goal_image,
+                    goal_image_prompt=self.goal_image_prompt
+                    if self.prompt_mode is None
+                    else None,
+                )
+            ],
             outputs=[aloha_policy.AlohaOutputs(adapt_to_pi=self.adapt_to_pi)],
         )
 
@@ -99,8 +122,10 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
         # Construct and return the final DataConfig.
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
-            repack_transforms=self.repack_transforms,
+            repack_transforms=repack,
             data_transforms=data_transforms,
-            model_transforms=model_transforms,
+            model_transforms=configure_prompt(
+                model_transforms, self.prompt_mode, self.fixed_prompt
+            ),
             action_sequence_keys=("action",),
         )

@@ -175,6 +175,26 @@ class LiberoEnv(gym.Env):
         self.goal_image_enabled = bool(
             OmegaConf.select(cfg, "goal_image.enabled", default=False)
         )
+        self._pro_reset_retried = None
+        if cfg.get("retry_unstable_reset", False):
+            if (
+                get_libero_type() != "pro"
+                or not self.custom_task_manifest
+                or not self.is_eval
+            ):
+                raise ValueError(
+                    "Reset recovery is only available for custom LIBERO-PRO evaluation."
+                )
+            self._pro_reset_retried = np.zeros(self.num_envs, dtype=bool)
+        self.pro_goal_image_enabled = self.goal_image_enabled and (
+            OmegaConf.select(cfg, "goal_image.mode") == "pro_realtime"
+        )
+        if self.pro_goal_image_enabled and (
+            get_libero_type() != "pro" or not self.custom_task_manifest
+        ):
+            raise ValueError(
+                "pro_realtime requires LIBERO_TYPE=pro and a task manifest."
+            )
         if self.goal_image_enabled and OmegaConf.select(
             cfg, "atomic_sequence.enabled", default=False
         ):
@@ -187,12 +207,12 @@ class LiberoEnv(gym.Env):
         if self.atomic_sequence_enabled and (
             not self.is_eval
             or (not self.custom_task_manifest and not self.goal_image_enabled)
-            or get_libero_type() != "standard"
+            or (get_libero_type() != "standard" and not self.pro_goal_image_enabled)
             or self.auto_reset
             or not self.ignore_terminations
         ):
             raise ValueError(
-                "Subgoal evaluation requires standard LIBERO (custom tasks for atomic_sequence) with "
+                "Subgoal evaluation requires compatible LIBERO tasks with "
                 "auto_reset=False and ignore_terminations=True."
             )
         if self.custom_task_manifest:
@@ -261,6 +281,7 @@ class LiberoEnv(gym.Env):
                 os.environ["LIBERO_TYPE"] = _type_val
                 seed = param.pop("seed")
                 atomic_sequence = param.pop("atomic_sequence", None)
+                pro_goal_sequence = param.pop("pro_goal_sequence", None)
                 ordered_subgoals = param.pop("ordered_subgoals", None)
 
                 if _type_val in ["pro", "plus"]:
@@ -300,6 +321,10 @@ class LiberoEnv(gym.Env):
                     from libero.libero.envs import OffScreenRenderEnv as WorkerEnv
 
                 env = WorkerEnv(**param)
+                if pro_goal_sequence is not None:
+                    from rlinf.envs.sim.libero.pro_goal_eval import ProGoalSequenceEnv
+
+                    env = ProGoalSequenceEnv(env, **pro_goal_sequence)
                 if atomic_sequence is not None:
                     pick_place = atomic_sequence.pop("pick_place", None)
                     if pick_place is not None:
@@ -529,7 +554,22 @@ class LiberoEnv(gym.Env):
                 env_fn_params[-1]["ordered_subgoals"] = (
                     self.task_suite.get_task_subgoals(self.task_ids[env_id])
                 )
-            if self.atomic_sequence_enabled:
+            if self.pro_goal_image_enabled:
+                task_id = str(int(self.task_ids[env_id]))
+                goal = self.cfg.goal_image
+                options = OmegaConf.to_container(
+                    goal.task_overrides[task_id], resolve=True
+                )
+                env_fn_params[-1]["pro_goal_sequence"] = {
+                    "cap_path": goal.cap_path,
+                    "goal_renderer": options.pop("renderer", "pro"),
+                    "max_steps_per_subgoal": goal.max_steps_per_subgoal,
+                    "completion_hold_steps": goal.completion_hold_steps,
+                    "failure_dump_dir": goal.failure_dump_dir,
+                    "retry_failed_goals": goal.retry_failed_goals,
+                    **options,
+                }
+            elif self.atomic_sequence_enabled:
                 from libero.libero.envs.bddl_utils import robosuite_parse_problem
 
                 from rlinf.envs.sim.libero.atomic_eval import validate_atomic_subgoals
@@ -1125,13 +1165,20 @@ class LiberoEnv(gym.Env):
         # Preserve LIBERO's existing 15-step settling behavior unless a model
         # explicitly requests a different reset wait (FastWAM uses 30).
         num_steps_wait = int(self.cfg.get("num_steps_wait", 15))
-        for _ in range(num_steps_wait):
-            zero_actions = np.zeros((len(env_idx), 7))
-            if self.cfg.reset_gripper_open:
-                zero_actions[:, -1] = -1
-            raw_obs, _reward, terminations, info_lists = self.env.step(
-                zero_actions, env_idx
+        if self._pro_reset_retried is not None:
+            settled = self.env.settle_pro_scene(
+                num_steps_wait, self.cfg.reset_gripper_open, id=env_idx
             )
+            raw_obs = [obs for obs, _ in settled]
+            self._pro_reset_retried[env_idx] = [retried for _, retried in settled]
+        else:
+            for _ in range(num_steps_wait):
+                zero_actions = np.zeros((len(env_idx), 7))
+                if self.cfg.reset_gripper_open:
+                    zero_actions[:, -1] = -1
+                raw_obs, _reward, terminations, info_lists = self.env.step(
+                    zero_actions, env_idx
+                )
         if self.current_raw_obs is None:
             self.current_raw_obs = [None] * self.num_envs
         if self.atomic_sequence_enabled or self.ordered_success_enabled:
@@ -1215,6 +1262,10 @@ class LiberoEnv(gym.Env):
         step_reward = self._calc_step_reward(terminations)
 
         infos = self._record_metrics(step_reward, terminations, infos)
+        if self._pro_reset_retried is not None:
+            infos["episode"]["pro_reset_retried"] = to_tensor(
+                self._pro_reset_retried.copy()
+            )
         if "goal_generation_failed" in infos:
             infos["episode"]["goal_generation_failed"] = to_tensor(goal_failures)
             infos["episode"]["goal_generation_stage"] = to_tensor(

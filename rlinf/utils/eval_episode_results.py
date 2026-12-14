@@ -101,6 +101,14 @@ def summarize_libero_episodes(
         "tasks": task_rows(records),
         "rounds": rounds,
     }
+    if any(
+        "pro_reset_retried" in record or "goal_generation_failed" in record
+        for record in records
+    ):
+        summary["diagnostics"] = {
+            key: sum(bool(r.get(key, False)) for r in records)
+            for key in ("pro_reset_retried", "goal_generation_failed")
+        }
     if any(record.get("order_required", False) for record in records):
         summary["success_definition"] = "strict_released_placement_order"
         summary["order_diagnostics"] = {
@@ -162,6 +170,9 @@ def summarize_libero_episodes(
         "first_placement_step",
         "second_placement_step",
     ]
+    for key in ("pro_reset_retried", "goal_generation_failed", "goal_generation_stage"):
+        if any(key in record for record in records):
+            fields.append(key)
     writer = csv.DictWriter(table, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
     task_names = {row["task_id"]: row["task_key"] for row in summary["tasks"]}

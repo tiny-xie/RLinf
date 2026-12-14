@@ -39,7 +39,9 @@ class Pi0Config:
     pcd: bool = False
     # Disable training image augmentation to preserve the full 224x224 view.
     image_augmentation: bool = True
-    # Identify LIBERO goal-image tokens in the third image slot.
+    # LIBERO reuses the unused wrist slot. RoboTwin has two real wrist views.
+    image_keys: tuple[str, ...] = model.IMAGE_KEYS
+    goal_image_key: str = "right_wrist_0_rgb"
     use_goal_role_embedding: bool = False
     # Shared preserves the original image path; other values create a goal-only tower.
     goal_encoder_type: str = "shared"
@@ -47,7 +49,7 @@ class Pi0Config:
     goal_encoder_seed: int = 0
     # Keep the caller's FSDP checkpointing setting during SFT when requested.
     sft_keep_gradient_checkpointing: bool = False
-    # Keep the third image as a physical slot, but mask/zero it for pure AE goals.
+    # Keep the goal image as a physical slot, but mask/zero it for pure AE goals.
     goal_in_prefix: bool = True
     # Joint prefix, or block-causal image/text/image ordering inspired by pi0.7.
     goal_prefix_mode: str = "joint"
@@ -65,6 +67,18 @@ class Pi0Config:
     gift_train_mode: str = "full"
 
     def __post_init__(self):
+        self.image_keys = tuple(self.image_keys)
+        if not self.image_keys or len(set(self.image_keys)) != len(self.image_keys):
+            raise ValueError("image_keys must contain distinct camera keys")
+        if (
+            self.use_goal_role_embedding
+            or self.goal_encoder_type != "shared"
+            or not self.goal_in_prefix
+            or self.goal_cross_attention_layers
+            or self.goal_prefix_mode != "joint"
+            or self.goal_injection_mode != "none"
+        ) and self.goal_image_key not in self.image_keys:
+            raise ValueError("Goal routing requires goal_image_key in image_keys")
         if self.goal_encoder_type not in {"shared", "pi05_siglip", "dinov2", "dinov3"}:
             raise ValueError(f"Unknown goal_encoder_type: {self.goal_encoder_type!r}")
         if self.goal_encoder_type != "shared" and (
@@ -156,16 +170,8 @@ class Pi0Config:
         image = torch.ones(batch_size, *model.IMAGE_RESOLUTION, 3)
         image_mask = torch.ones(batch_size, dtype=torch.bool)
         return model.Observation(
-            images={
-                "base_0_rgb": image,
-                "left_wrist_0_rgb": image,
-                "right_wrist_0_rgb": image,
-            },
-            image_masks={
-                "base_0_rgb": image_mask,
-                "left_wrist_0_rgb": image_mask,
-                "right_wrist_0_rgb": image_mask,
-            },
+            images={key: image.clone() for key in self.image_keys},
+            image_masks={key: image_mask.clone() for key in self.image_keys},
             state=torch.ones(batch_size, self.action_dim),
             tokenized_prompt=torch.ones(
                 batch_size, self.max_token_len, dtype=torch.long

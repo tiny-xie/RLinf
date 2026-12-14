@@ -71,20 +71,25 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     use_goal_role_embedding = bool(
         OmegaConf.select(model_cfg, "use_goal_role_embedding", default=False)
     )
-    if use_goal_role_embedding and (
-        not OmegaConf.select(cfg, "openpi_data.use_goal_image", default=False)
-        or OmegaConf.select(model_cfg, "num_images_in_input", default=2) != 3
+    from rlinf.models.embodiment.openpi.modules.model import IMAGE_KEYS
+
+    use_goal = bool(OmegaConf.select(cfg, "openpi_data.use_goal_image", default=False))
+    robotwin = model_cfg.get("config_name") == "pi05_robotwin_goal"
+    goal_key = "goal_0_rgb" if robotwin else "right_wrist_0_rgb"
+    image_keys = (*IMAGE_KEYS, goal_key) if robotwin and use_goal else IMAGE_KEYS
+    if (use_goal_role_embedding or extended_goal) and not use_goal:
+        raise ValueError("Goal routing requires openpi_data.use_goal_image=True")
+    if (robotwin or use_goal_role_embedding or extended_goal) and (
+        model_cfg.get("num_images_in_input") != len(image_keys)
     ):
         raise ValueError(
-            "openpi.use_goal_role_embedding requires openpi_data.use_goal_image=True "
-            "and openpi.num_images_in_input=3."
+            f"Expected num_images_in_input={len(image_keys)} for {image_keys}"
         )
-    if extended_goal and (
-        not OmegaConf.select(cfg, "openpi_data.use_goal_image", default=False)
-        or OmegaConf.select(model_cfg, "num_images_in_input", default=2) != 3
+    if tuple(model_cfg.get("image_keys", image_keys)) != image_keys or (
+        model_cfg.get("goal_image_key", goal_key) != goal_key
     ):
         raise ValueError(
-            "Goal routing requires openpi_data.use_goal_image=True and openpi.num_images_in_input=3."
+            f"Expected image_keys={image_keys} and goal_image_key={goal_key}"
         )
     set_torch_compile(bool(OmegaConf.select(model_cfg, "torch_compile", default=True)))
     # Existing Pi0.5 templates predate the explicit switch, so preserve their
@@ -132,6 +137,8 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         "image_augmentation": bool(
             OmegaConf.select(model_cfg, "image_augmentation", default=True)
         ),
+        "image_keys": image_keys,
+        "goal_image_key": goal_key,
         "use_goal_role_embedding": use_goal_role_embedding,
         "goal_encoder_type": goal_encoder_type,
         "goal_encoder_path": str(

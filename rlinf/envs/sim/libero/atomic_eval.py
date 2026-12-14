@@ -70,7 +70,13 @@ def load_goal_robot_poses(
     path: str, predicates: list[tuple[str, ...]]
 ) -> list[dict[str, float]]:
     """Load named robot-joint targets for each predicate, without fallback."""
-    library = json.loads(Path(path).read_text())
+    return select_goal_robot_poses(json.loads(Path(path).read_text()), predicates)
+
+
+def select_goal_robot_poses(
+    library: dict, predicates: list[tuple[str, ...]]
+) -> list[dict[str, float]]:
+    """Validate and select joint targets from a standalone or bundled library."""
     if library.get("version") != 1:
         raise ValueError("Goal robot pose library must have version 1.")
     entries = {}

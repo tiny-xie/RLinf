@@ -98,7 +98,7 @@ class SFTRunner:
                     self.global_step,
                     self.max_steps,
                     self.cfg.runner.val_check_interval,
-                    self.cfg.runner.save_interval,
+                    self.save_interval,
                     1.0,
                     run_time_exceeded=False,
                 )
@@ -199,6 +199,15 @@ class SFTRunner:
 
     def set_max_steps(self) -> None:
         self.num_steps_per_epoch = self.actor.get_max_steps_per_epoch().wait()[0]
+        # Resolve epoch-based saves against this loader, including gradient accumulation.
+        save_epochs = self.cfg.runner.get("save_interval_epochs", -1)
+        if type(save_epochs) is not int:
+            raise ValueError("runner.save_interval_epochs must be an integer")
+        self.save_interval = (
+            save_epochs * self.num_steps_per_epoch
+            if save_epochs > 0
+            else self.cfg.runner.get("save_interval", -1)
+        )
         max_epochs = self.cfg.runner.get("max_epochs", -1)
         max_steps = self.cfg.runner.get("max_steps", -1)
 

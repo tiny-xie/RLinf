@@ -1,0 +1,83 @@
+# robotwin50 · pi0.5 language baseline. All goal architectures inherit this configuration.
+defaults:
+  - model/pi0_5@actor.model
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor,env,rollout: all
+
+runner:
+  task_type: sft
+  logger:
+    log_path: ../results
+    project_name: agentic-gc-robotwin
+    experiment_name: robotwin50_prompt_sft_openpi_${actor.model.openpi_data.prompt_mode}_seed0
+    logger_backends: [tensorboard]
+  max_epochs: 4
+  max_steps: -1  # Optional step cap. When both limits are set, the earlier one wins.
+  save_interval_epochs: -1  # A positive epoch interval overrides save_interval.
+  save_interval: 4288  # Optimizer steps (2 epochs at global batch 256 on this dataset).
+  val_check_interval: -1
+
+data:
+  train_data_paths: ${oc.env:ROBOTWIN_DATA_ROOT,/mnt/public/datasets/robotwin_data}/lerobot_clean_subtasks_goal_v2
+  num_workers: 4
+
+actor:
+  group_name: ActorGroup
+  training_backend: fsdp
+  micro_batch_size: 8
+  global_batch_size: 256
+  seed: 0
+  model:
+    pi05: true
+    model_path: ${oc.env:PI05_BASE_PATH,./checkpoints/pi05_base_pytorch}
+    action_dim: 14
+    num_action_chunks: 50
+    openpi:
+      task: sft
+      config_name: pi05_robotwin_goal
+      num_images_in_input: 3
+      discrete_state_input: true
+      image_augmentation: false
+      goal_encoder_type: shared
+      use_goal_role_embedding: false
+      goal_in_prefix: true
+      goal_prefix_mode: joint
+      goal_cross_attention_layers: []
+      goal_injection_mode: none
+    openpi_data:
+      use_goal_image: false
+      prompt_mode: ${oc.env:PROMPT_MODE,original}  # original | fix | mask
+      fixed_prompt: "achieve the state shown in the goal image"  # Only used in fix mode.
+      adapt_to_pi: false
+      extra_delta_transform: true
+      norm_stats_path: ${data.train_data_paths}/assets/pi05_robotwin_goal/norm_stats.json
+
+  optim:
+    lr: 7.5e-5
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-8
+    weight_decay: 1.0e-10
+    clip_grad: 1.0
+    lr_scheduler: constant
+    lr_warmup_steps: 0
+
+  fsdp_config:
+    strategy: fsdp
+    sharding_strategy: no_shard
+    use_orig_params: true
+    gradient_checkpointing: true
+    gradient_checkpointing_use_reentrant: false
+    save_training_state: false
+    save_full_model_weights: true

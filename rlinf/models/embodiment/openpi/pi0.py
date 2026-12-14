@@ -21,6 +21,7 @@ subclasses (eval / RL / DAgger / DSRL) inherit this module.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any, NamedTuple, Sequence
 
@@ -243,6 +244,11 @@ class Pi0(model.BaseModel):
                     dtype=torch.int64,
                 ),
             )
+        if config.image_keys != model.IMAGE_KEYS:
+            image_spec = json.dumps([config.image_keys, config.goal_image_key]).encode()
+            self.register_buffer(
+                "input_image_spec", torch.tensor(list(image_spec), dtype=torch.uint8)
+            )
         # Persistent tensor metadata works with FSDP state_dict and safetensors.
         # Old prefix-only checkpoints retain their original key layout.
         if (
@@ -284,6 +290,14 @@ class Pi0(model.BaseModel):
         unexpected_keys,
         error_msgs,
     ):
+        image_spec = state_dict.get(prefix + "input_image_spec")
+        expected_images = getattr(self, "input_image_spec", None)
+        if (image_spec is None) != (expected_images is None) or (
+            image_spec is not None
+            and expected_images is not None
+            and not torch.equal(image_spec.cpu(), expected_images.cpu())
+        ):
+            error_msgs.append("Checkpoint and configured image layouts differ")
         key = prefix + "goal_conditioning_spec"
         incoming = state_dict.get(key)
         expected = getattr(self, "goal_conditioning_spec", None)
@@ -362,7 +376,7 @@ class Pi0(model.BaseModel):
     def prepare_condition_context(self, obs: model.Observation) -> ConditionContext:
         """Encode images once, applying role once before either goal route.
 
-        Pure AE routing keeps a zero, invalid third prefix slot while preserving
+        Pure AE routing keeps a zero, invalid goal prefix slot while preserving
         the real goal memory and its independent validity for cross-attention.
         """
         tokens = []
@@ -373,23 +387,22 @@ class Pi0(model.BaseModel):
         gift_features = {}
         gift_observation_index = None
 
-        # Embed images through SigLIP in IMAGE_KEYS order (not dict iteration
-        # order). Official OpenPI preprocess rebuilds cameras this way, then
-        # concatenates ``list(observation.images.values())``.
-        image_names = [name for name in model.IMAGE_KEYS if name in obs.images]
-        image_names.extend(name for name in obs.images if name not in model.IMAGE_KEYS)
+        goal_key = self._config.goal_image_key
+        keys = self._config.image_keys
+        image_names = [name for name in keys if name in obs.images]
+        image_names.extend(name for name in obs.images if name not in keys)
         if (
             self.goal_role_embedding is not None
             or self._config.goal_cross_attention_layers
             or not self._config.goal_in_prefix
             or self._config.goal_prefix_mode != "joint"
             or self.goal_vision is not None
-        ) and "right_wrist_0_rgb" not in obs.images:
-            raise ValueError("Goal conditioning requires the third goal-image slot.")
+        ) and goal_key not in obs.images:
+            raise ValueError(f"Goal conditioning requires image {goal_key!r}.")
         for name in image_names:
-            if self.goal_vision is not None and name == "right_wrist_0_rgb":
+            if self.goal_vision is not None and name == goal_key:
                 image_tokens = self.goal_vision(obs.images[name])
-            elif self.gift is not None and name in {"base_0_rgb", "right_wrist_0_rgb"}:
+            elif self.gift is not None and name in {"base_0_rgb", goal_key}:
                 image_tokens, features = self.img(
                     obs.images[name], return_features=True
                 )
@@ -398,14 +411,14 @@ class Pi0(model.BaseModel):
                     gift_observation_index = len(tokens)
             else:
                 image_tokens, _ = self.img(obs.images[name])  # (B, num_patches, width)
-            if self.goal_role_embedding is not None and name == "right_wrist_0_rgb":
+            if self.goal_role_embedding is not None and name == goal_key:
                 role = self.goal_role_embedding.to(dtype=image_tokens.dtype)
                 valid = obs.image_masks[name][:, None, None].to(image_tokens.dtype)
                 image_tokens = image_tokens + valid * role
             image_valid = einops.repeat(
                 obs.image_masks[name], "b -> b s", s=image_tokens.shape[1]
             )
-            if name == "right_wrist_0_rgb":
+            if name == goal_key:
                 goal_image_index = len(tokens)
                 if self._config.goal_cross_attention_layers:
                     goal_tokens, goal_valid = image_tokens, image_valid
@@ -422,8 +435,8 @@ class Pi0(model.BaseModel):
             tokens[gift_observation_index] = self.gift(
                 tokens[gift_observation_index],
                 gift_features["base_0_rgb"],
-                gift_features["right_wrist_0_rgb"],
-                obs.image_masks["base_0_rgb"] & obs.image_masks["right_wrist_0_rgb"],
+                gift_features[goal_key],
+                obs.image_masks["base_0_rgb"] & obs.image_masks[goal_key],
             )
 
         if self._config.goal_prefix_mode != "joint":
@@ -598,7 +611,10 @@ class Pi0(model.BaseModel):
         # observation to embed_dtype for Gemma / SigLIP. Keep actions in
         # fp32 like the RL sampler: action / time projections stay fp32.
         observation = model.preprocess_observation(
-            observation, train=train and self._config.image_augmentation, rng=rng
+            observation,
+            train=train and self._config.image_augmentation,
+            rng=rng,
+            image_keys=self._config.image_keys,
         )
 
         observation = model._observation_to_dtype(observation, self.embed_dtype)
@@ -806,7 +822,9 @@ class Pi0(model.BaseModel):
         Returns:
             actions: (B, action_horizon, action_dim)
         """
-        observation = model.preprocess_observation(observation, train=False)
+        observation = model.preprocess_observation(
+            observation, train=False, image_keys=self._config.image_keys
+        )
 
         dt = -1.0 / num_steps
         B = observation.state.shape[0]
@@ -1059,7 +1077,9 @@ class Pi0(model.BaseModel):
         device = actions.device
 
         observation = model.preprocess_observation(
-            observation, train=self._config.image_augmentation
+            observation,
+            train=self._config.image_augmentation,
+            image_keys=self._config.image_keys,
         )
         observation = model._observation_to_dtype(observation, self.embed_dtype)
         actions = actions.to(dtype=torch.float32)

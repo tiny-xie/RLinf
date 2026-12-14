@@ -35,6 +35,12 @@ mp.set_start_method("spawn", force=True)
     config_name="libero_spatial_starvla_eval",
 )
 def main(cfg) -> None:
+    if "pro" in cfg and cfg.env.eval.env_type == "libero":
+        from evaluations.libero.run_pro import run_pro
+
+        run_pro(cfg)
+        return
+
     cfg.runner.task_type = "embodied_eval"
     cfg = validate_cfg(cfg)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))

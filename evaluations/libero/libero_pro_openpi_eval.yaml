@@ -1,0 +1,36 @@
+# Fill both ??? paths, then run: bash evaluations/run_eval.sh libero_pro_openpi_eval
+defaults:
+  - libero_pro_openpi_base
+  - _self_
+
+pro:
+  arch: goal_role  # prompt | goal_image | goal_role | astar_b | pi07 | pi07_reverse | external_encoder
+  suite: both  # position | task | both
+  pnp: both  # joint | split | both. Language runs once per suite.
+  split_pnp_prompt: false  # Split goals share one pick-and-place instruction per object.
+  root: /mnt/public/datasets/libero_pro/pro
+  check_only: false  # Validate configs and assets without launching workers.
+
+rollout:
+  model:
+    model_path: ???  # global_step_N, actor/ or full_weights.pt
+    openpi_data:
+      norm_stats_path: ???  # /path/to/training_dataset/norm_stats.json
+      prompt_mode: original  # original | fix | mask
+      fixed_prompt: "achieve the state shown in the goal image"
+    # Optional overrides for astar_b or external_encoder. Match the SFT recipe.
+    # openpi:
+    #   goal_cross_attention_layers: [17]  # zero-based, e.g. [5, 11, 17] for B3
+    #   goal_encoder_type: pi05_siglip  # pi05_siglip | dinov2 | dinov3
+    #   goal_encoder_path: /path/to/encoder
+
+env:
+  eval:
+    total_num_envs: 200  # Across all visible GPUs. Must divide 2,000.
+    seed: 0
+    max_episode_steps: 600
+    video_cfg:
+      save_video: false
+    retry_unstable_reset: true  # Retry the same trial with softer initial contacts after ejection.
+    goal_image:
+      retry_failed_goals: true

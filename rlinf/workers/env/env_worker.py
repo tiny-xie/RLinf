@@ -623,7 +623,11 @@ class EnvWorker(Worker):
                 record["goal_generation_stage"] = int(
                     episode_info["goal_generation_stage"][index]
                 )
-        for key in ("goal_image_repacked", "goal_image_native_goal"):
+        for key in (
+            "goal_image_repacked",
+            "goal_image_native_goal",
+            "pro_reset_retried",
+        ):
             if key in episode_info:
                 for index, record in enumerate(records):
                     record[key] = bool(episode_info[key][index])

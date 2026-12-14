@@ -1,0 +1,25 @@
+defaults:
+  - libero130_prompt_sft_openpi
+  - _self_
+
+runner:
+  logger:
+    experiment_name: libero130_goal_role_sft_openpi_${actor.model.openpi_data.prompt_mode}_seed0
+  max_epochs: 4
+  max_steps: -1  # Optional step cap. When both limits are set, the earlier one wins.
+  save_interval_epochs: 2  # Follow the loader length when switching datasets.
+  save_interval: 6536  # Used only when save_interval_epochs is disabled.
+
+data:
+  train_data_paths: ${oc.env:LIBERO_DATA_ROOT,/mnt/public/datasets/libero_pro/without_zero_tail}/libero130_subtask_goal_image
+
+actor:
+  model:
+    openpi:
+      num_images_in_input: 3
+      use_goal_role_embedding: true
+    openpi_data:
+      norm_stats_path: ${data.train_data_paths}/norm_stats.json
+      use_goal_image: true
+      prompt_mode: original  # original | fix | mask
+      fixed_prompt: "achieve the state shown in the goal image"  # Only used in fix mode.

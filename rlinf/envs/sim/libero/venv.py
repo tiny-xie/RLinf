@@ -172,8 +172,13 @@ def _worker(
                 env.close()
                 seed = data.pop("seed")
                 atomic_sequence = data.pop("atomic_sequence", None)
+                pro_goal_sequence = data.pop("pro_goal_sequence", None)
                 ordered_subgoals = data.pop("ordered_subgoals", None)
                 env = OffScreenRenderEnv(**data)
+                if pro_goal_sequence is not None:
+                    from rlinf.envs.sim.libero.pro_goal_eval import ProGoalSequenceEnv
+
+                    env = ProGoalSequenceEnv(env, **pro_goal_sequence)
                 if atomic_sequence is not None:
                     from rlinf.envs.sim.libero.atomic_eval import AtomicSequenceEnv
 
@@ -184,6 +189,10 @@ def _worker(
                     env = OrderedPlacementEnv(env, ordered_subgoals)
                 env.seed(seed)
                 p.send(None)
+            elif cmd == "settle_pro_scene":
+                from rlinf.envs.sim.libero.pro_goal_eval import settle_pro_scene
+
+                p.send(settle_pro_scene(env, *data))
             elif cmd == "begin_atomic_sequence":
                 p.send(env.begin_atomic_sequence())
             elif cmd == "resume_atomic_sequence":
@@ -308,11 +317,16 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
         """Start a fresh policy chunk after any per-environment stage change."""
         self._atomic_sequence_command("resume_atomic_sequence", id)
 
-    def _atomic_sequence_command(self, command: str, id=None):
+    def settle_pro_scene(self, steps, open_gripper, id=None):
+        return self._atomic_sequence_command(
+            "settle_pro_scene", id, (steps, open_gripper)
+        )
+
+    def _atomic_sequence_command(self, command: str, id=None, data=None):
         self._assert_is_not_closed()
         id = self._wrap_id(id)
         if self.is_async:
             self._assert_id(id)
         for i in id:
-            self.workers[i].parent_remote.send([command, None])
+            self.workers[i].parent_remote.send([command, data])
         return [self.workers[i].parent_remote.recv() for i in id]

@@ -1,0 +1,91 @@
+# Shared LIBERO-PRO runtime. Launch libero_pro_openpi_eval.yaml instead.
+# Results: logs/<run>/<suite>_<pnp>/episode_results/{episodes.csv,task_success_rates.csv,summary.json}
+defaults:
+  - _self_
+  - override hydra/job_logging: stdout
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+pro:
+  runtime: ${pro.root}/runtime/rlinf-liberopro-0bcf73621c78
+  config_path: ${pro.root}/runtime/config
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    env,rollout: all
+  tracer:
+    enable: false
+
+runner:
+  task_type: embodied_eval
+  only_eval: true
+  eval_rounds: 1
+  max_epochs: 1
+  max_steps: -1
+  val_check_interval: -1
+  save_interval: -1
+  resume_dir: null
+  ckpt_path: null
+  overlap_env_bootstrap: false
+  logger:
+    log_path: ./logs
+    project_name: agentic-gc-libero
+    experiment_name: libero_pro
+    logger_backends: [tensorboard]
+
+env:
+  group_name: EnvGroup
+  eval:
+    env_type: libero
+    task_suite_name: libero_custom
+    custom_task_manifest: null  # Generated from the selected suite in cap_path.
+    task_id_filter: null
+    rollout_epoch: null  # Computed as 2,000 / total_num_envs.
+    group_size: 1
+    is_eval: true
+    auto_reset: false
+    ignore_terminations: true
+    use_fixed_reset_state_ids: true
+    use_ordered_reset_state_ids: true
+    continue_eval_across_epochs: true
+    save_episode_results: true
+    max_steps_per_rollout_epoch: ${env.eval.max_episode_steps}
+    reset_gripper_open: true
+    num_steps_wait: 15
+    skip_intermediate_renders: false
+    reward_coef: 1.0
+    use_rel_reward: true
+    init_params:
+      camera_heights: 224
+      camera_widths: 224
+    video_cfg:
+      info_on_video: true
+      video_base_dir: ${runner.logger.log_path}/video/eval
+      fps: 20
+    goal_image:
+      enabled: null  # Derived from pro.arch. Disabled only for prompt.
+      mode: pro_realtime
+      # Both suites and their named pose libraries. Images are rendered live.
+      cap_path: evaluations/libero/libero_pro_cap.json
+      task_overrides: {}
+      failure_dump_dir: ${runner.logger.log_path}/goal_failures
+      max_steps_per_subgoal: ${env.eval.max_episode_steps}
+      completion_hold_steps: 3
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  generation_backend: huggingface
+  recompute_logprobs: false
+  enable_offload: false
+  pipeline_stage_num: 1
+  seed: ${env.eval.seed}
+  external_prompt:
+    enabled: false
+  model:
+    openpi:
+      task: eval
+      action_horizon: 10

@@ -1,0 +1,27 @@
+defaults:
+  - robotwin50_prompt_sft_openpi
+  - _self_
+
+runner:
+  logger:
+    experiment_name: robotwin50_goal_role_sft_openpi_${actor.model.openpi_data.prompt_mode}_seed0
+  max_epochs: 4
+  max_steps: -1  # Optional step cap. When both limits are set, the earlier one wins.
+  save_interval_epochs: -1  # A positive epoch interval overrides save_interval.
+  save_interval: 4288  # Optimizer steps (2 epochs at global batch 256 on this dataset).
+
+data:
+  train_data_paths: ${oc.env:ROBOTWIN_DATA_ROOT,/mnt/public/datasets/robotwin_data}/lerobot_clean_subtasks_goal_v2
+
+actor:
+  model:
+    openpi:
+      num_images_in_input: 4
+      image_keys: [base_0_rgb, left_wrist_0_rgb, right_wrist_0_rgb, goal_0_rgb]
+      goal_image_key: goal_0_rgb
+      use_goal_role_embedding: true
+    openpi_data:
+      norm_stats_path: ${data.train_data_paths}/assets/pi05_robotwin_goal/norm_stats.json
+      use_goal_image: true
+      prompt_mode: ${oc.env:PROMPT_MODE,original}  # original | fix | mask
+      fixed_prompt: "achieve the state shown in the goal image"  # Only used in fix mode.

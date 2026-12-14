@@ -23,6 +23,7 @@ from rlinf.models.embodiment.openpi.policies import libero_policy
 from rlinf.models.embodiment.openpi.policies.steering_commands import (
     SampleSteeringCommand,
 )
+from rlinf.models.embodiment.openpi.transforms.prompt import configure_prompt
 
 
 @dataclasses.dataclass(frozen=True)
@@ -36,6 +37,8 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
     extra_delta_transform: bool = False
     use_goal_image: bool = False
     goal_image_prompt: str | None = libero_policy.GOAL_IMAGE_PROMPT
+    prompt_mode: str | None = None
+    fixed_prompt: str | None = None
     use_steering_commands: bool = False
 
     @override
@@ -81,7 +84,9 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
                 libero_policy.LiberoInputs(
                     model_type=model_config.model_type,
                     use_goal_image=self.use_goal_image,
-                    goal_image_prompt=self.goal_image_prompt,
+                    goal_image_prompt=self.goal_image_prompt
+                    if self.prompt_mode is None
+                    else None,
                 )
             ],
             outputs=[libero_policy.LiberoOutputs()],
@@ -116,5 +121,7 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
-            model_transforms=model_transforms,
+            model_transforms=configure_prompt(
+                model_transforms, self.prompt_mode, self.fixed_prompt
+            ),
         )

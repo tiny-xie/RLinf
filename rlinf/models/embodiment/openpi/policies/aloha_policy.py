@@ -49,6 +49,8 @@ class AlohaInputs(transforms.DataTransformFn):
     # If true, this will convert the joint and gripper values from the standard Aloha space to
     # the space used by the pi internal runtime which was used to train the base model.
     adapt_to_pi: bool = True
+    use_goal_image: bool = False
+    goal_image_prompt: str | None = None
 
     # The expected cameras names. All input cameras must be in this set. Missing cameras will be
     # replaced with black images and the corresponding `image_mask` will be set to False.
@@ -106,6 +108,20 @@ class AlohaInputs(transforms.DataTransformFn):
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
 
+        if self.use_goal_image:
+            if not all(image_masks.values()):
+                raise ValueError(
+                    "RoboTwin requires both wrist views alongside the goal"
+                )
+            goal = convert_image(
+                data.get("observation/goal_image", data.get("goal_image"))
+            )
+            if goal is None or goal.ndim != 3 or goal.shape[-1] != 3:
+                raise ValueError("Expected a single RGB goal_image for RoboTwin")
+            images["goal_0_rgb"] = goal
+            image_masks["goal_0_rgb"] = np.True_
+            if self.goal_image_prompt is not None:
+                inputs["prompt"] = self.goal_image_prompt
         return inputs
 
 

@@ -111,6 +111,7 @@ def _normalize_state_dict(state_dict):
                 in {
                     "goal_role_embedding",
                     "goal_conditioning_spec",
+                    "input_image_spec",
                     "gift_conditioning_spec",
                     "goal_encoder_spec",
                 }
@@ -256,6 +257,10 @@ def load_base_safetensors(
         safetensors.torch.load_file(str(safetensors_path), device="cpu"),
         safetensors_path,
     )
+    # Base SigLIP weights are shared across views. Full checkpoints must match.
+    image_spec = getattr(model, "input_image_spec", None)
+    if image_spec is not None and allow_missing_goal_attention:
+        state_dict.setdefault("input_image_spec", image_spec.clone())
     state_dict = _prepare_goal_attention_weights(
         model, state_dict, allow_initialize=allow_missing_goal_attention
     )
