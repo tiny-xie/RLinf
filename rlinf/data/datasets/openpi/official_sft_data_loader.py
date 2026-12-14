@@ -36,7 +36,6 @@ def build_official_openpi_sft_dataloader(
     eval_dataset: bool = False,
 ) -> tuple[Any, Any]:
     """Build the SFT loader provided by OpenPI for a LeRobot dataset."""
-    del rank
     repo_id = resolve_lerobot_repo_id(data_paths)
     if repo_id is None:
         raise ValueError(
@@ -75,9 +74,40 @@ def build_official_openpi_sft_dataloader(
     )
     _validate_openpi_model_shape(model_cfg, config)
 
-    data_loader = openpi_data_loader.create_data_loader(
-        config, framework="pytorch", shuffle=not eval_dataset
-    )
+    frame_range = OmegaConf.select(cfg, "data.train_frame_range", default=None)
+    if frame_range is None or eval_dataset:
+        data_loader = openpi_data_loader.create_data_loader(
+            config, framework="pytorch", shuffle=not eval_dataset
+        )
+    else:
+        # Restrict sampling before DDP sharding. LeRobot still sees its original
+        # episode indices, so action chunks retain the normal boundary padding.
+        from torch.utils.data import DistributedSampler, Subset
+
+        dc = config.data.create(config.assets_dirs, config.model)
+        ds = openpi_data_loader.create_torch_dataset(
+            dc, config.model.action_horizon, config.model
+        )
+        start, stop = frame_range
+        if not 0 <= start < stop <= len(ds):
+            raise ValueError(
+                f"Invalid train_frame_range {frame_range} for {len(ds)} frames"
+            )
+        ds = Subset(ds, range(start, stop))
+        ds = openpi_data_loader.transform_dataset(ds, dc)
+        sampler = DistributedSampler(
+            ds, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True
+        )
+        batches = openpi_data_loader.TorchDataLoader(
+            ds,
+            local_batch_size=batch_size,
+            sampler=sampler,
+            shuffle=False,
+            num_workers=config.num_workers,
+            seed=config.seed,
+            framework="pytorch",
+        )
+        data_loader = openpi_data_loader.DataLoaderImpl(dc, batches)
     return data_loader, data_loader.data_config()
 
 
